@@ -44,12 +44,12 @@ launchable, and at home in Explorer.
 
 ## Installation
 
-Grab the latest no wait, `WslIntegrations-x64.msi` — from
+Grab the latest `WslIntegrations-x64.msi` — from
 [Releases](../../releases). The installer handles COM registration
 and file associations per machine. A default WSL distro must be
 installed for `.desktop` icon resolution.
 
-> **ARM64:** an `arm64` MSI is produced for ARM64 Windows machines.
+> **ARM64:** an `arm64/aarch64` MSI is produced for ARM64 Windows machines.
 > It is built but **not yet validated on hardware** — reports
 > are welcome.
 
