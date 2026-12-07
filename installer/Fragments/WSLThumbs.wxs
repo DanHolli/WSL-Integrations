@@ -9,8 +9,7 @@
     <ComponentGroup Id="WslThumbsComponents" Directory="INSTALLFOLDER">
       <Component Id="WslThumbsNativeDll" Guid="eb4ed4cd-54f4-4d21-9c50-d6a1c2074936">
         <File Id="WslThumbsNativeDllFile"
-              Source=".\bin\wslthumbs-$(sys.BUILDARCH).dll"
-              KeyPath="no" />
+      Source=".\bin\wslthumbs-$(sys.BUILDARCH).dll"              KeyPath="no" />
         <!-- KeyPath=no: the RegistryValue below anchors the component,
              which is best practice for shell-extension registrations -->
 
