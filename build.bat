@@ -183,6 +183,11 @@ if "%MODE%"=="--cli" (
     set "DO_CLI=1"
 )
 
+:: --- derive display version: latest git tag, or 0.0.0-dev for untagged builds
+for /f %%v in ('git describe --tags --abbrev^=0 2^>nul') do set "GITVER=%%v"
+if not defined GITVER set "GITVER=v0.0.0-dev"
+set "PRODUCTVERSION=%GITVER:v=%"
+
 if "%DO_BUILD%"=="1" (
     echo [1/3] Building wslthumbs.dll ^(%CONFIG%, %TARGET%^) ...
     cargo build --lib --%CONFIG% --target %TARGET%

@@ -3,7 +3,7 @@
   <!-- UpgradeCode NEVER changes once released; ProductCode is regenerated per release -->
   <Package Name="WSL Integrations"
            Manufacturer="DanHolli"
-           Version="0.1.0"
+           Version="$(env.PRODUCTVERSION)"
            UpgradeCode="f06d68b9-104e-4470-8029-e32fe2da8e56"
            Compressed="yes"
            Scope="perMachine">
