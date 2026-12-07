@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- ======================================================================
+       WslThumbs.wxs — the WslThumbsNative provider itself:
+       the DLL payload, its COM CLSID registration, and the shell hooks that
+       bind Explorer's thumbnail/icon layers to it.
+       ====================================================================== -->
+  <Fragment>
+    <ComponentGroup Id="WslThumbsComponents" Directory="INSTALLFOLDER">
+      <Component Id="WslThumbsNativeDll" Guid="eb4ed4cd-54f4-4d21-9c50-d6a1c2074936">
+        <File Id="WslThumbsNativeDllFile"
+              Source=".\bin\wslthumbs-$(sys.BUILDARCH).dll"
+              KeyPath="no" />
+        <!-- KeyPath=no: the RegistryValue below anchors the component,
+             which is best practice for shell-extension registrations -->
+
+        <!-- CLSID registration. [INSTALLFOLDER] resolves per-machine
+             at install time; no hardcoded path to maintain -->
+        <RegistryValue Root="HKCR" Key="CLSID\{6f8bf2f0-2b4e-4a72-9f1e-9d0a9c4a5d3e}"
+                       Type="string" Value="WslThumbProvider (native)" />
+        <RegistryValue Root="HKCR"
+                       Key="CLSID\{6f8bf2f0-2b4e-4a72-9f1e-9d0a9c4a5d3e}\InprocServer32"
+                       Type="string" Value="[INSTALLFOLDER]wslthumbs.dll"
+                       KeyPath="yes" />
+        <RegistryValue Root="HKCR"
+                       Key="CLSID\{6f8bf2f0-2b4e-4a72-9f1e-9d0a9c4a5d3e}\InprocServer32"
+                       Name="ThreadingModel" Type="string" Value="Apartment" />
+
+        <!-- ================================================================
+             .desktop — THUMBNAIL provider hook (extension key level)
+             ================================================================ -->
+        <RegistryValue Root="HKCR" Key=".desktop\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"
+                       Type="string" Value="{6f8bf2f0-2b4e-4a72-9f1e-9d0a9c4a5d3e}" />
+
+        <!-- ================================================================
+             .appimage — ICON handler hook (extension key level).
+             DefaultIcon MUST be %1 or the handler is never consulted.
+             ================================================================ -->
+        <RegistryValue Root="HKCR" Key=".appimage\ShellEx\IconHandler"
+                       Type="string" Value="{6f8bf2f0-2b4e-4a72-9f1e-9d0a9c4a5d3e}" />
+        <RegistryValue Root="HKCR" Key=".appimage\DefaultIcon"
+                       Type="string" Value="%1" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

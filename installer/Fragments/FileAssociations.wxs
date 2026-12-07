@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- ======================================================================
+       FileAssociations.wxs — declares the Linux file types and their
+       "run/launch in WSL" verbs. Owns the extension default values and the
+       ProgID trees; knows nothing about which DLL serves icons/thumbnails.
+       ====================================================================== -->
+  <Fragment>
+    <ComponentGroup Id="FileAssocComponents" Directory="INSTALLFOLDER">
+      <Component Id="WslFileAssociations" Guid="486d0d68-fde2-47b5-84df-0a57f54724d6">
+        <!-- Registry anchor: keeps this component independent of any file -->
+        <RegistryValue Root="HKCR" Key="WSL.ShellScript"
+                       Type="string" Value="Linux Shell Script" KeyPath="yes" />
+
+        <!-- ================================================================
+             EXTENSION DECLARATIONS
+             ================================================================ -->
+        <RegistryValue Root="HKCR" Key=".sh"        Type="string" Value="WSL.ShellScript" />
+        <RegistryValue Root="HKCR" Key=".bash"     Type="string" Value="WSL.ShellScript" />
+        <RegistryValue Root="HKCR" Key=".zsh"      Type="string" Value="WSL.ShellScript" />
+        <RegistryValue Root="HKCR" Key=".desktop"   Type="string" Value="WSL.DesktopEntry" />
+        <RegistryValue Root="HKCR" Key=".appimage"  Type="string" Value="WSL.AppImage" />
+
+        <!-- ================================================================
+             PROGID: WSL.ShellScript (.sh / .bash / .zsh)
+             ================================================================ -->
+        <RegistryValue Root="HKCR" Key="WSL.ShellScript\DefaultIcon"
+                       Type="string" Value="C:\Windows\System32\wsl.exe,0" />
+        <RegistryValue Root="HKCR" Key="WSL.ShellScript\shell\open"
+                       Type="string" Value="Run in WSL" />
+        <RegistryValue Root="HKCR" Key="WSL.ShellScript\shell\open\command"
+                       Type="string"
+                       Value="&quot;C:\Windows\System32\wsl.exe&quot; -e bash -c &quot;p=$$(wslpath -u '%1'); bash \&quot;$p\&quot;; read -r -p 'Press Enter to close...' _&quot;" />
+
+        <!-- ================================================================
+             PROGID: WSL.DesktopEntry (.desktop)
+             ================================================================ -->
+        <RegistryValue Root="HKCR" Key="WSL.DesktopEntry"
+                       Type="string" Value="Linux Desktop Launcher" />
+        <RegistryValue Root="HKCR" Key="WSL.DesktopEntry\DefaultIcon"
+                       Type="string" Value="C:\Windows\System32\wsl.exe,0" />
+        <RegistryValue Root="HKCR" Key="WSL.DesktopEntry\shell\open"
+                       Type="string" Value="Launch in WSL" />
+        <RegistryValue Root="HKCR" Key="WSL.DesktopEntry\shell\open\command"
+                       Type="string"
+                       Value="&quot;C:\Windows\System32\wsl.exe&quot; --exec bash -c &quot;daemonize /usr/bin/gio launch \&quot;$$(wslpath -u '%1')\&quot;; sleep 1&quot;" />
+
+        <!-- ================================================================
+             PROGID: WSL.AppImage (.appimage)
+             ================================================================ -->
+        <RegistryValue Root="HKCR" Key="WSL.AppImage"
+                       Type="string" Value="Linux AppImage Application" />
+        <RegistryValue Root="HKCR" Key="WSL.AppImage\DefaultIcon"
+                       Type="string" Value="%1" />
+        <RegistryValue Root="HKCR" Key="WSL.AppImage\shell\open"
+                       Type="string" Value="Run in WSL" />
+        <RegistryValue Root="HKCR" Key="WSL.AppImage\shell\open\command"
+                       Type="string"
+                       Value="&quot;C:\Windows\System32\conhost.exe&quot; --headless &quot;C:\Windows\System32\wsl.exe&quot; -e bash -c &quot;p=$$(wslpath '%1'); exec \&quot;$p\&quot;&quot;" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

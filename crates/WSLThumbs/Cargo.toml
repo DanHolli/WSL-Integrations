@@ -1,0 +1,32 @@
+[package]
+name = "wslthumbs"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+# cli: used by the --exe test-harness build. debug_log prints to
+# stdout instead of the opt-in log file. DLL behavior unchanged.
+cli = []
+
+[dependencies]
+resvg = "0.50"
+backhand = { version = "0.21", default-features = false, features = ["gzip", "zstd", "xz"] }
+windows-registry = "0.6"
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+    "Win32_System_SystemServices",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }

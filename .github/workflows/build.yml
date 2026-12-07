@@ -1,0 +1,115 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:      # enables manual "Run workflow" button
+
+permissions:
+  contents: write   # required for release asset upload on tag builds
+
+jobs:
+  build:
+    name: Build & pack (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x64
+            os: windows-latest
+            arch: x64
+          - name: arm64
+            os: windows-11-arm
+            arch: aarch64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          # Fetch by BRANCH/TAG NAME, not by pinned OID. This repo uses
+          # sha256 object format (64-char OIDs); fetch-by-OID against
+          # GitHub's server currently fails with "couldn't find remote
+          # ref". Fetching the ref itself sidesteps the bug.
+          ref: ${{ github.ref_name }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.x'
+
+      - name: Install WiX v7
+        run: dotnet tool install --global wix --version 7.*
+
+      - name: Add WiX to PATH
+        shell: pwsh
+        run: echo "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Build and pack MSI
+        shell: cmd
+        run: build.bat --arch ${{ matrix.arch }}
+
+      - name: Show bin contents
+        if: always()
+        shell: cmd
+        run: dir bin 2>nul || echo "bin missing"
+
+      - name: Compute SHA256 checksums
+        if: always()
+        shell: pwsh
+        run: |
+          if (-not (Test-Path bin)) {
+            Write-Host "::error::bin\ missing — build.bat failed; see the build step log for [MISSING]/[fail] lines"
+            exit 1
+          }
+          Get-ChildItem bin\*.msi, bin\*.dll -ErrorAction SilentlyContinue | ForEach-Object {
+            $h = (Get-FileHash $_ -Algorithm SHA256).Hash
+            "$h  $($_.Name)" | Tee-Object -FilePath "bin\$($_.Name).sha256" -Append
+          }
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: WslIntegrations-${{ matrix.arch }}
+          path: |
+            bin/*.msi
+            bin/*.dll
+            bin/*.sha256
+
+  release:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true           # eyeball before publishing — SmartScreen will thank you later
+          files: |
+            dist/*.msi
+            dist/*.sha256
+          body: |
+            Automated build from tag ${{ github.ref.name }}.
+            SHA256 checksums provided (.sha256 files).
+            arm64 builds are EXPERIMENTAL — see README.

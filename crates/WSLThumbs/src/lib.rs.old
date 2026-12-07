@@ -1,0 +1,1320 @@
+// WslThumbs native COM DLL v0.7 — multi-entry ICO ladder (16..256 + 48).
+// Gap-fill prefers re-rendering from the vector source (when SVG); PNG
+// sources fall back to bilinear rescale from the nearest larger raster.
+// Collision-proof temp dirs; size-aware disk cache.
+
+#![allow(non_snake_case)]
+
+use std::cell::RefCell;
+use std::fs;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use resvg::tiny_skia;
+use resvg::usvg;
+
+use backhand::{FilesystemReader, InnerNode, Node, SquashfsFileReader};
+use windows_registry::CURRENT_USER;
+
+use windows::core::{implement, Interface, GUID, HSTRING, IUnknown, PCWSTR, PWSTR, Result, HRESULT};
+use windows::Win32::Foundation::{
+    E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, GENERIC_READ, HANDLE,
+    S_FALSE, S_OK, CLASS_E_NOAGGREGATION, CLASS_E_CLASSNOTAVAILABLE,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
+};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapScaler,
+    IWICFormatConverter, IWICImagingFactory, WICBitmapDitherTypeNone,
+    WICBitmapInterpolationModeHighQualityCubic, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoTaskMemFree, IClassFactory, IClassFactory_Impl, IPersist, IPersist_Impl,
+    IPersistFile, IPersistFile_Impl, IStream, CLSCTX_INPROC_SERVER, STGM,
+};
+use windows::Win32::UI::Shell::{
+    IExtractIconW, IExtractIconW_Impl, IInitializeWithItem, IInitializeWithItem_Impl,
+    IShellItem, IThumbnailProvider, IThumbnailProvider_Impl, SIGDN_FILESYSPATH, WTS_ALPHATYPE,
+    WTSAT_ARGB,
+};
+use windows::Win32::UI::Shell::PropertiesSystem::{
+    IInitializeWithFile, IInitializeWithFile_Impl, IInitializeWithStream,
+    IInitializeWithStream_Impl,
+};
+use windows::Win32::UI::WindowsAndMessaging::{LoadImageW, IMAGE_ICON, LR_LOADFROMFILE, HICON};
+
+// {6f8bf2f0-2b4e-4a72-9f1e-9d0a9c4a5d3e}
+fn provider_clsid() -> GUID {
+    GUID::from_values(
+        0x6f8bf2f0,
+        0x2b4e,
+        0x4a72,
+        [0x9f, 0x1e, 0x9d, 0x0a, 0x9c, 0x4a, 0x5d, 0x3e],
+    )
+}
+
+fn guid_str(g: &GUID) -> String {
+    format!("{g:?}")
+}
+
+const GIL_DONTCACHE: u32 = 0x0001;
+const GIL_NOTFILENAME: u32 = 0x0008;
+
+// -------------------------------------------------------------------
+// diagnostics
+
+fn debug_log(msg: &str) {
+    use std::io::Write as _;
+    if let Ok(mut f) = fs::OpenOptions::new()
+        // disabled .create so logging is user optional
+        // enable logs by creating the log file
+        // .create(true)
+        .append(true)
+        .open(r"C:\WslThumbs\debug.log")
+        {
+            let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+            let _ = writeln!(f, "{now} {msg}");
+        }
+}
+
+fn local_cache_dir() -> PathBuf {
+    PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default())
+    .join("WslThumbCache")
+}
+
+fn ensure_dir(p: &Path) {
+    let _ = fs::create_dir_all(p);
+}
+
+fn path_hash(s: &str) -> String {
+    // fnv-1a
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Monotonic per-process counter — temp dir uniqueness even when two
+/// threads land in the same clock tick (which previously produced a
+/// colliding directory and a lost icon.ico race).
+fn temp_seq() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+// -------------------------------------------------------------------
+// sniffers
+
+fn is_png(data: &[u8]) -> bool {
+    data.len() > 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47
+}
+
+fn is_svg(data: &[u8]) -> bool {
+    if data.len() < 4 {
+        return false;
+    }
+    let head = &data[..data.len().min(512)];
+    let text = String::from_utf8_lossy(head);
+    let trimmed = text.trim_start();
+    trimmed.starts_with("<svg") || trimmed.starts_with("<?xml")
+}
+
+/// First 16 bytes of a file, zero-filled on short read/error — magic sniffing.
+fn read_head(path: &Path) -> [u8; 16] {
+    let mut head = [0u8; 16];
+    if let Ok(mut f) = fs::File::open(path) {
+        let _ = f.read(&mut head);
+    }
+    head
+}
+
+/// True if the file begins with ELF magic (\x7fELF) — AppImages.
+fn is_elf(path: &Path) -> bool {
+    let r = read_head(path).starts_with(&[0x7f, b'E', b'L', b'F']);
+    debug_log(&format!("sniff: elf({}) = {}", path.display(), r));
+    r
+}
+
+// -------------------------------------------------------------------
+// SVG rendering (resvg)
+
+fn svg_to_png(svg: &[u8], px: u32) -> Option<Vec<u8>> {
+    let opts = usvg::Options::default();
+    let tree = match usvg::Tree::from_data(svg, &opts) {
+        Ok(t) => t,
+        Err(e) => {
+            debug_log(&format!("svg: usvg parse failed: {e}"));
+            return None;
+        }
+    };
+
+    let size = tree.size();
+    let (sw, sh) = (size.width(), size.height());
+    debug_log(&format!("svg: intrinsic {}x{}, target px={}", sw, sh, px));
+    if sw <= 0.0 || sh <= 0.0 {
+        debug_log("svg: zero intrinsic size");
+        return None;
+    }
+
+    let scale = (px as f32 / sw).min(px as f32 / sh);
+    let w = ((sw * scale).ceil() as u32).max(1);
+    let h = ((sh * scale).ceil() as u32).max(1);
+
+    let mut pixmap = match tiny_skia::Pixmap::new(w, h) {
+        Some(p) => p,
+        None => {
+            debug_log(&format!("svg: pixmap alloc failed {w}x{h}"));
+            return None;
+        }
+    };
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(w as f32 / sw, h as f32 / sh),
+                  &mut pixmap.as_mut(),
+    );
+
+    match pixmap.encode_png() {
+        Ok(b) => {
+            debug_log(&format!("svg: rendered {w}x{h} ({} bytes)", b.len()));
+            Some(b)
+        }
+        Err(e) => {
+            debug_log(&format!("svg: png encode failed: {e}"));
+            None
+        }
+    }
+}
+
+// -------------------------------------------------------------------
+// appimage (backhand)
+
+fn find_sqfs_offset(f: &mut fs::File) -> Option<u64> {
+    const MAGIC: [u8; 4] = [0x68, 0x73, 0x71, 0x73]; // "hsqs"
+    const WINDOW: usize = 1024 * 1024;
+
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut buf = vec![0u8; WINDOW];
+    let mut pos: u64 = 0;
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            debug_log("appimage: eof before any hsqs");
+            return None;
+        }
+        for i in 0..n.saturating_sub(3) {
+            if buf[i..i + 4] == MAGIC {
+                if i + 32 <= n
+                    && buf[i + 28] == 4
+                    && buf[i + 29] == 0
+                    && buf[i + 30] == 0
+                    && buf[i + 31] == 0
+                    {
+                        let off = pos + i as u64;
+                        debug_log(&format!("appimage: valid superblock at {off}"));
+                        f.seek(SeekFrom::Start(0)).ok()?;
+                        return Some(off);
+                    }
+                    debug_log(&format!(
+                        "appimage: spurious hsqs at {} (bad version)",
+                                       pos + i as u64
+                    ));
+            }
+        }
+        if n < WINDOW {
+            debug_log("appimage: window exhausted, no valid superblock");
+            return None;
+        }
+        pos += (n - 3) as u64;
+        f.seek(SeekFrom::Current(-3)).ok()?;
+    }
+}
+
+fn norm_path(p: &str) -> String {
+    p.trim_start_matches('/').replace('\\', "/")
+}
+
+fn open_appimage(path: &Path) -> Option<FilesystemReader<'static>> {
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            debug_log(&format!("appimage: open failed: {e}"));
+            return None;
+        }
+    };
+    let offset = find_sqfs_offset(&mut file)?;
+    match FilesystemReader::from_reader_with_offset(BufReader::new(file), offset) {
+        Ok(fs) => {
+            debug_log(&format!(
+                "appimage: backhand opened, {} nodes",
+                fs.files().count()
+            ));
+            Some(fs)
+        }
+        Err(e) => {
+            debug_log(&format!("appimage: backhand open failed: {e}"));
+            None
+        }
+    }
+}
+
+fn find_node<'a>(
+    fs: &'a FilesystemReader,
+    mpath: &str,
+) -> Option<&'a Node<SquashfsFileReader>> {
+    let want = norm_path(mpath);
+    fs.files().find(|n| norm_path(&n.fullpath.to_string_lossy()) == want)
+}
+
+fn read_member(fs: &FilesystemReader, mpath: &str) -> Option<Vec<u8>> {
+    match find_node(fs, mpath) {
+        None => {
+            debug_log(&format!("appimage: member '{}' not found", mpath));
+            None
+        }
+        Some(node) => match &node.inner {
+            InnerNode::File(file) => {
+                let mut reader = fs.file(file).reader();
+                let mut bytes = Vec::new();
+                match reader.read_to_end(&mut bytes) {
+                    Ok(_) => {
+                        debug_log(&format!("appimage: read '{}' ({} bytes)", mpath, bytes.len()));
+                        if bytes.is_empty() { None } else { Some(bytes) }
+                    }
+                    Err(e) => {
+                        debug_log(&format!("appimage: read '{}' failed: {e}", mpath));
+                        None
+                    }
+                }
+            }
+            _ => {
+                debug_log(&format!("appimage: member '{}' is not a file", mpath));
+                None
+            }
+        },
+    }
+}
+
+fn member_symlink_target(fs: &FilesystemReader, mpath: &str) -> Option<String> {
+    let node = find_node(fs, mpath)?;
+    match &node.inner {
+        InnerNode::Symlink(s) => {
+            let t = s.link.to_string_lossy().trim().to_string();
+            debug_log(&format!("appimage: '{}' is symlink -> '{}'", mpath, t));
+            if t.is_empty() { None } else { Some(t) }
+        }
+        _ => None,
+    }
+}
+
+fn extract_appimage_icon(path: &Path) -> Option<Vec<u8>> {
+    let fs = open_appimage(path)?;
+
+    if let Some(target) = member_symlink_target(&fs, ".DirIcon") {
+        let mut target = target;
+        let mut hops = 0;
+        loop {
+            hops += 1;
+            if hops > 5 {
+                debug_log("appimage: hop limit exceeded");
+                break;
+            }
+            let cand = target.trim_start_matches('/').to_string();
+            if let Some(next) = member_symlink_target(&fs, &cand) {
+                debug_log(&format!("appimage: hop {hops}: '{cand}' -> '{next}'"));
+                target = next;
+                continue;
+            }
+            match read_member(&fs, &cand) {
+                Some(data) if is_png(&data) || is_svg(&data) => {
+                    debug_log(&format!(
+                        "appimage: chain resolved hop {hops} '{}'",
+                        cand
+                    ));
+                    return Some(data);
+                }
+                Some(_) => {
+                    debug_log(&format!("appimage: hop {hops} non-image, fallback"));
+                    break;
+                }
+                None => {
+                    debug_log(&format!("appimage: hop {hops} chain broken at '{cand}'"));
+                    break;
+                }
+            }
+        }
+    } else if let Some(probe) = read_member(&fs, ".DirIcon") {
+        if is_png(&probe) || is_svg(&probe) {
+            debug_log("appimage: .DirIcon direct image");
+            return Some(probe);
+        }
+    }
+
+    let dirs_exts: &[(&str, &str)] = &[
+        ("usr/share/icons/hicolor/scalable/apps", ".svg"),
+        ("usr/share/icons/hicolor/256x256/apps", ".png"),
+        ("usr/share/icons/hicolor/128x128/apps", ".png"),
+        ("usr/share/pixmaps", ".svg"),
+        ("usr/share/pixmaps", ".png"),
+        ("", ".svg"),
+        ("", ".png"),
+    ];
+    for (dir, ext) in dirs_exts {
+        for node in fs.files() {
+            let p = norm_path(&node.fullpath.to_string_lossy());
+            if !p.ends_with(ext) {
+                continue;
+            }
+            let parent = match p.rsplit_once('/') {
+                Some((d, _)) => d.to_string(),
+                None => String::new(),
+            };
+            if *dir != "" && parent != *dir {
+                continue;
+            }
+            if *dir == "" && p.contains('/') {
+                continue;
+            }
+            if let Some(data) = read_member(&fs, &p) {
+                if is_png(&data) || is_svg(&data) {
+                    debug_log(&format!("appimage: fallback hit '{p}'"));
+                    return Some(data);
+                }
+            }
+        }
+    }
+    debug_log("appimage: no usable icon");
+    None
+}
+
+// -------------------------------------------------------------------
+// WSL metadata (registry) + .desktop
+
+fn registry_default_distro() -> Option<(String, Option<u32>)> {
+    let lxss = match CURRENT_USER.open(r"Software\Microsoft\Windows\CurrentVersion\Lxss") {
+        Ok(k) => k,
+        Err(e) => {
+            debug_log(&format!("registry: Lxss open failed: {e}"));
+            return None;
+        }
+    };
+    let guid = match lxss.get_string("DefaultDistribution") {
+        Ok(g) => g,
+        Err(e) => {
+            debug_log(&format!("registry: DefaultDistribution read failed: {e}"));
+            return None;
+        }
+    };
+    let distro = match lxss.open(&guid) {
+        Ok(k) => k,
+        Err(e) => {
+            debug_log(&format!("registry: distro key '{guid}' open failed: {e}"));
+            return None;
+        }
+    };
+    let name = distro.get_string("DistributionName").ok()?;
+    let uid = distro.get_u32("DefaultUid").ok();
+    debug_log(&format!("registry: default distro '{name}' uid={uid:?}"));
+    Some((name, uid))
+}
+
+fn wsl_home_from_passwd(win_root: &str, uid: u32) -> Option<String> {
+    let passwd = format!(r"{}\etc\passwd", win_root);
+    let text = match fs::read_to_string(&passwd) {
+        Ok(t) => t,
+        Err(e) => {
+            debug_log(&format!("desktop: /etc/passwd read failed: {e}"));
+            return None;
+        }
+    };
+    for line in text.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() >= 6 {
+            if let Ok(u) = f[2].parse::<u32>() {
+                if u == uid && !f[5].is_empty() {
+                    debug_log(&format!("desktop: passwd uid {uid} -> {}", f[5]));
+                    return Some(f[5].trim_end_matches('/').to_string());
+                }
+            }
+        }
+    }
+    debug_log(&format!("desktop: uid {uid} not in /etc/passwd"));
+    None
+}
+
+/// Last-resort only.
+fn whoami_fallback() -> Option<String> {
+    debug_log("desktop: whoami fallback (spawning wsl.exe)");
+    let child = Command::new(r"C:\Windows\System32\wsl.exe")
+    .args(["-e", "whoami"])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn();
+    match child {
+        Ok(mut c) => {
+            let mut bytes = Vec::new();
+            if let Some(mut stdout) = c.stdout.take() {
+                let _ = stdout.read_to_end(&mut bytes);
+            }
+            let _ = c.wait();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let u = text.trim().trim_matches('\0').to_string();
+            if u.is_empty() { None } else { Some(format!("/home/{u}")) }
+        }
+        Err(e) => {
+            debug_log(&format!("desktop: wsl.exe spawn failed: {e}"));
+            None
+        }
+    }
+}
+
+fn derive_win_root_and_uid(path: &str) -> Option<(String, Option<u32>)> {
+    if path.starts_with(r"\\wsl.") {
+        let parts: Vec<&str> = path.split('\\').collect();
+        if parts.len() >= 4 {
+            let r = format!(r"\\{}\{}", parts[2], parts[3]);
+            debug_log(&format!("desktop: unc root '{r}'"));
+            return Some((r, None));
+        }
+        debug_log("desktop: malformed unc path");
+        return None;
+    }
+    let (name, uid) = registry_default_distro()?;
+    Some((format!(r"\\wsl.localhost\{}", name), uid))
+}
+
+fn extract_desktop_icon(path: &Path) -> Option<Vec<u8>> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            debug_log(&format!("desktop: read failed: {e}"));
+            return None;
+        }
+    };
+    debug_log(&format!("desktop: read {} bytes", text.len()));
+    let mut icon = String::new();
+    let mut exec = String::new();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("Icon=") {
+            icon = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("Exec=") {
+            exec = v.trim().to_string();
+        }
+    }
+    if icon.is_empty() {
+        debug_log("desktop: no Icon=");
+        return None;
+    }
+    debug_log(&format!("desktop: icon='{icon}' exec='{exec}'"));
+
+    let path_str = path.to_string_lossy().to_string();
+    let (win_root, uid) = derive_win_root_and_uid(&path_str)?;
+
+    // home ladder: Exec= > registry uid/passwd > whoami
+    let mut home = String::new();
+    if let Some(idx) = exec.find("/home/") {
+        let rest = &exec[idx + "/home/".len()..];
+        let end = rest.find(|c: char| c == ' ' || c == '"' || c == '\t').unwrap_or(rest.len());
+        let user = rest[..end].split('/').next().unwrap_or("").trim_matches('"');
+        if !user.is_empty() {
+            home = format!("/home/{user}");
+            debug_log(&format!("desktop: home from Exec= '{home}'"));
+        }
+    }
+    if home.is_empty() {
+        if let Some(uid) = uid.filter(|u| *u != 0) {
+            if let Some(h) = wsl_home_from_passwd(&win_root, uid) {
+                home = h;
+            }
+        }
+    }
+    if home.is_empty() {
+        home = whoami_fallback()?;
+    }
+    debug_log(&format!("desktop: home resolved '{home}'"));
+
+    let candidates: Vec<String>;
+    if icon.starts_with('/') {
+        candidates = vec![icon.clone()];
+    } else {
+        let sizes = ["256x256", "128x128", "96x96", "512x512", "scalable"];
+        let bases = [
+            format!("{home}/AppImages/.icons/"),
+                format!("{home}/.local/share/icons/hicolor/"),
+                    "/usr/share/icons/hicolor/".to_string(),
+                    "/usr/share/pixmaps/".to_string(),
+        ];
+        let mut list = Vec::new();
+        for b in &bases {
+            if b.contains("/hicolor/") {
+                for s in sizes {
+                    list.push(format!("{b}{s}/apps/{icon}.png"));
+                    list.push(format!("{b}{s}/apps/{icon}.svg"));
+                    list.push(format!("{b}{s}/apps/{icon}"));
+                }
+            } else {
+                list.push(format!("{b}{icon}.png"));
+                list.push(format!("{b}{icon}.svg"));
+                list.push(format!("{b}{icon}"));
+            }
+        }
+        candidates = list;
+    }
+
+    for cand in &candidates {
+        let win = format!("{}{}", win_root, cand.replace('/', "\\"));
+        let data = match fs::read(&win) {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        if is_png(&data) {
+            debug_log(&format!("desktop: FOUND png at '{cand}'"));
+            return Some(data);
+        }
+        if is_svg(&data) {
+            debug_log(&format!("desktop: FOUND svg at '{cand}'"));
+            return Some(data);
+        }
+    }
+    debug_log(&format!("desktop: all {} candidates exhausted", candidates.len()));
+    None
+}
+
+// -------------------------------------------------------------------
+// PNG bytes -> HBITMAP (WIC) / HICON (multi-entry ICO + LoadImageW)
+
+fn png_to_hbitmap(png: &[u8], cx: u32, tmp: &Path) -> Result<HBITMAP> {
+    let tmp_png = tmp.join("render.png");
+    fs::write(&tmp_png, png)?;
+
+    let wpath = HSTRING::from(tmp_png.as_os_str().to_str().unwrap_or_default());
+
+    unsafe {
+        let factory: IWICImagingFactory =
+        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let decoder = factory.CreateDecoderFromFilename(
+            &wpath,
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand,
+        )?;
+        let frame = decoder.GetFrame(0)?;
+
+        let converter: IWICFormatConverter = factory.CreateFormatConverter()?;
+        converter.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+
+        let mut sw: u32 = 0;
+        let mut sh: u32 = 0;
+        converter.GetSize(&mut sw, &mut sh)?;
+        debug_log(&format!("wic: source {sw}x{sh}, target cx={cx}"));
+        if sw == 0 || sh == 0 {
+            return Err(windows::core::Error::from(E_FAIL));
+        }
+
+        let (tw, th) = if sw >= sh {
+            let th = ((sh as u64 * cx as u64) / sw as u64).max(1) as u32;
+            (cx, th)
+        } else {
+            let tw = ((sw as u64 * cx as u64) / sh as u64).max(1) as u32;
+            (tw, cx)
+        };
+
+        let scaler: IWICBitmapScaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(
+            &converter,
+            tw,
+            th,
+            WICBitmapInterpolationModeHighQualityCubic,
+        )?;
+
+        let stride = (tw * 4) as usize;
+        let mut buf = vec![0u8; stride * th as usize];
+        scaler.CopyPixels(core::ptr::null(), stride as u32, &mut buf)?;
+
+        // Top-down DIB (negative height) — matches WIC row order
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: tw as i32,
+                biHeight: -(th as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0 as u32,
+                biSizeImage: (stride * th as usize) as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut core::ffi::c_void = core::ptr::null_mut();
+        let hbmp = CreateDIBSection(
+            HDC::default(),
+                                    &bmi,
+                                    DIB_RGB_COLORS,
+                                    &mut bits,
+                                    HANDLE::default(),
+                                    0,
+        )?;
+
+        if bits.is_null() {
+            return Err(windows::core::Error::from(E_FAIL));
+        }
+        std::ptr::copy_nonoverlapping(buf.as_ptr(), bits as *mut u8, buf.len());
+        Ok(hbmp)
+    }
+}
+
+/// Pack PNG renders into a multi-entry ICO (PNG-compressed entries,
+/// valid Vista+). Entries must be sorted ascending by size.
+fn write_ico(entries: &[(u32, Vec<u8>)], path: &Path) -> Result<()> {
+    if entries.is_empty() {
+        return Err(windows::core::Error::from(E_FAIL));
+    }
+    let header_len = 6 + 16 * entries.len();
+    let mut ico: Vec<u8> = Vec::new();
+    ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // type: icon
+    ico.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+
+    let mut offset = header_len as u32;
+    for &(dim, ref png) in entries {
+        let db = if dim >= 256 { 0 } else { dim as u8 };
+        ico.extend_from_slice(&[db, db, 0, 0]);      // w, h, colors, reserved
+        ico.extend_from_slice(&1u16.to_le_bytes());  // planes
+        ico.extend_from_slice(&32u16.to_le_bytes()); // bpp (nominal for PNG entries)
+        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&offset.to_le_bytes());
+        offset += png.len() as u32;
+    }
+    for (_, png) in entries {
+        ico.extend_from_slice(png);
+    }
+    fs::write(path, &ico)?;
+    debug_log(&format!("hicon: wrote ico {} entries {} bytes", entries.len(), ico.len()));
+    Ok(())
+}
+
+/// Load one size out of an ICO file.
+fn load_ico_hicon(path: &Path, cx: u32) -> Result<HICON> {
+    let wpath = HSTRING::from(path.as_os_str().to_str().unwrap_or_default());
+    unsafe {
+        let h = LoadImageW(None, &wpath, IMAGE_ICON, cx as i32, cx as i32, LR_LOADFROMFILE)?;
+        let hicon = HICON(h.0);
+        debug_log(&format!("hicon: LoadImageW {cx}px ok ({hicon:?})"));
+        Ok(hicon)
+    }
+}
+
+/// Rescale a PNG render to a different size (raster gap-fill fallback).
+/// Pure tiny_skia: decode -> bilinear resample -> encode. Only reached
+/// when the source is a PNG (or an SVG re-render failed) and the
+/// requested slot is uncovered.
+fn rescale_png(png: &[u8], cx: u32, _tmp: &Path) -> Option<Vec<u8>> {
+    let src = tiny_skia::Pixmap::decode_png(png).ok()?;
+    let (sw, sh) = (src.width() as f64, src.height() as f64);
+
+    // larger dimension exactly cx, aspect preserved
+    let (tw, th) = if sw >= sh {
+        (cx, ((sh * cx as f64 / sw).round() as u32).max(1))
+    } else {
+        (((sw * cx as f64 / sh).round() as u32).max(1), cx)
+    };
+
+    let mut dst = tiny_skia::Pixmap::new(tw, th)?;
+
+    // bilinear, sampling in premultiplied space (safe: linear ops commute
+    // with premultiplication)
+    let px = |p: &tiny_skia::Pixmap, x: u32, y: u32| -> [f64; 4] {
+        let c = p.pixel(x, y).unwrap_or_else(|| {
+            tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, 0).unwrap()
+        });
+        [c.red() as f64, c.green() as f64, c.blue() as f64, c.alpha() as f64]
+    };
+
+    for dy in 0..th {
+        for dx in 0..tw {
+            let fx = ((dx as f64 + 0.5) * sw / tw as f64 - 0.5).clamp(0.0, sw - 1.0);
+            let fy = ((dy as f64 + 0.5) * sh / th as f64 - 0.5).clamp(0.0, sh - 1.0);
+            let (x0, y0) = (fx.floor() as u32, fy.floor() as u32);
+            let mut x1 = x0 + 1;
+            let mut y1 = y0 + 1;
+            x1 = x1.min(src.width() - 1);
+            y1 = y1.min(src.height() - 1);
+            let (tx, ty) = (fx - x0 as f64, fy - y0 as f64);
+
+            let mut acc = [0.0f64; 4];
+            for (ox, oy, wgt) in [
+                (x0, y0, (1.0 - tx) * (1.0 - ty)),
+                (x1, y0, tx * (1.0 - ty)),
+                (x0, y1, (1.0 - tx) * ty),
+                (x1, y1, tx * ty),
+            ] {
+                let c = px(&src, ox, oy);
+                for i in 0..4 {
+                    acc[i] += c[i] * wgt;
+                }
+            }
+
+            let r = acc[0].round().clamp(0.0, 255.0) as u8;
+            let g = acc[1].round().clamp(0.0, 255.0) as u8;
+            let b = acc[2].round().clamp(0.0, 255.0) as u8;
+            let a = acc[3].round().clamp(0.0, 255.0) as u8;
+            // PremultipliedColorU8::from_rgba clamps channels to ≤ alpha,
+            // safe for premultiplied interpolation output.
+            let idx = ((dy * tw + dx) * 4) as usize;
+            dst.data_mut()[idx..idx + 4].copy_from_slice(&[r, g, b, a]);
+        }
+    }
+
+    let out = dst.encode_png().ok()?;
+    debug_log(&format!("rescale: {sw}x{sh} -> {tw}x{th} ({} bytes)", out.len()));
+    Some(out)
+}
+
+// -------------------------------------------------------------------
+// provider object
+
+#[derive(Default)]
+struct State {
+    file: Option<PathBuf>,
+    tmp: Option<PathBuf>,
+}
+
+impl State {
+    fn make_temp_dir(&mut self) {
+        let base = std::env::temp_dir();
+        let dir = base.join(format!(
+            "WslThumb_{}_{}_{}",
+            std::process::id(),
+                                    temp_seq(),
+                                    path_hash(&format!("{:?}", std::time::SystemTime::now()))
+        ));
+        let _ = fs::create_dir_all(&dir);
+        debug_log(&format!("temp: {}", dir.display()));
+        self.tmp = Some(dir);
+    }
+
+    fn cleanup_temp(&mut self) {
+        if let Some(t) = self.tmp.take() {
+            debug_log(&format!("temp: cleanup {}", t.display()));
+            let _ = fs::remove_dir_all(t);
+        }
+    }
+
+    /// Raw source bytes (pre-normalization), fetched ONCE per Extract —
+    /// drives ICO entry policy AND (when SVG) direct gap-fill renders.
+    fn extract_raw(&self) -> Option<Vec<u8>> {
+        let file = self.file.as_ref()?;
+        if is_elf(file) {
+            extract_appimage_icon(file)
+        } else {
+            extract_desktop_icon(file)
+        }
+    }
+
+    /// Extract + normalize to PNG bytes at the requested size, cache-aware.
+    fn extract(&self, cx: u32) -> Option<Vec<u8>> {
+        let file = match self.file.as_ref() {
+            Some(f) => f,
+            None => {
+                debug_log("extract: no source file set");
+                return None;
+            }
+        };
+
+        // Cache first — repeat views are instant
+        let cache = local_cache_dir();
+        if let Ok(meta) = fs::metadata(file) {
+            let mt = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+            let key = path_hash(&file.to_string_lossy());
+            let cached = cache.join(format!("{key}_{}_{}_{}.png", meta.len(), mt, cx));
+            if cached.exists() {
+                if let Ok(data) = fs::read(&cached) {
+                    debug_log(&format!("cache hit {}", cached.display()));
+                    return Some(data);
+                }
+            } else {
+                debug_log(&format!("cache miss {}", cached.display()));
+            }
+        }
+
+        // Dispatch by CONTENT, not filename
+        let raw = if is_elf(file) {
+            debug_log("dispatch: appimage (ELF)");
+            extract_appimage_icon(file)
+        } else {
+            debug_log("dispatch: desktop (text)");
+            extract_desktop_icon(file)
+        }?;
+
+        // normalize SVG -> PNG at requested size
+        let png = if is_png(&raw) {
+            debug_log(&format!("normalize: passthrough png ({} bytes)", raw.len()));
+            raw
+        } else if is_svg(&raw) {
+            debug_log("normalize: svg render");
+            svg_to_png(&raw, cx)?
+        } else {
+            debug_log("normalize: unrecognized bytes");
+            return None;
+        };
+
+        // store cache at the PNG level
+        ensure_dir(&cache);
+        if let Ok(meta) = fs::metadata(file) {
+            let mt = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+            let key = path_hash(&file.to_string_lossy());
+            let _ = fs::write(cache.join(format!("{key}_{}_{}_{}.png", meta.len(), mt, cx)), &png);
+        }
+        Some(png)
+    }
+}
+
+#[implement(
+IThumbnailProvider,
+IInitializeWithFile,
+IInitializeWithStream,
+IInitializeWithItem,
+IPersist,
+IPersistFile,
+IExtractIconW
+)]
+struct WslThumbProvider {
+    state: RefCell<State>,
+}
+
+impl WslThumbProvider {
+    fn new() -> Self {
+        debug_log("ctor: WslThumbProvider::new");
+        Self { state: RefCell::new(State::default()) }
+    }
+}
+
+impl IInitializeWithFile_Impl for WslThumbProvider_Impl {
+    fn Initialize(&self, pszfilepath: &PCWSTR, _grfmode: u32) -> Result<()> {
+        let path = unsafe { pszfilepath.to_string()? };
+        let mut st = self.this.state.borrow_mut();
+        st.file = Some(PathBuf::from(&path));
+        drop(st);
+        debug_log(&format!("InitFile: {path}"));
+        Ok(())
+    }
+}
+
+impl IInitializeWithStream_Impl for WslThumbProvider_Impl {
+    fn Initialize(&self, pstream: Option<&IStream>, _grfmode: u32) -> Result<()> {
+        let stream = pstream
+        .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?
+        .clone();
+
+        let mut st = self.this.state.borrow_mut();
+        st.make_temp_dir();
+        let tmp = st.tmp.clone().unwrap();
+        let dest = tmp.join("stream.bin");
+        let mut f = fs::File::create(&dest)?;
+
+        const CHUNK: usize = 65536;
+        let mut buf = vec![0u8; CHUNK];
+        let mut total: u64 = 0;
+        unsafe {
+            loop {
+                let mut read: u32 = 0;
+                let hr = stream.Read(
+                    buf.as_mut_ptr() as *mut core::ffi::c_void,
+                                     CHUNK as u32,
+                                     Some(&mut read),
+                );
+                if hr.is_err() || read == 0 {
+                    break;
+                }
+                f.write_all(&buf[..read as usize])?;
+                total += read as u64;
+            }
+        }
+        debug_log(&format!("InitStream: {total} bytes -> {}", dest.display()));
+        st.file = Some(dest);
+        drop(st);
+        Ok(())
+    }
+}
+
+impl IInitializeWithItem_Impl for WslThumbProvider_Impl {
+    fn Initialize(&self, psi: Option<&IShellItem>, _grfmode: u32) -> Result<()> {
+        let item = psi.ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
+        let path = unsafe {
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = name.to_string()?;
+            CoTaskMemFree(Some(name.0 as *const core::ffi::c_void));
+            path
+        };
+
+        let mut st = self.this.state.borrow_mut();
+        st.file = Some(PathBuf::from(&path));
+        drop(st);
+        debug_log(&format!("InitItem: {path}"));
+        Ok(())
+    }
+}
+
+// IPersist base required by IPersistFile
+impl IPersist_Impl for WslThumbProvider_Impl {
+    fn GetClassID(&self) -> Result<GUID> {
+        debug_log("GetClassID");
+        Ok(provider_clsid())
+    }
+}
+
+// Classic init route for icon handlers: IPersistFile::Load
+impl IPersistFile_Impl for WslThumbProvider_Impl {
+    fn IsDirty(&self) -> HRESULT {
+        debug_log("IPersistFile::IsDirty");
+        S_FALSE
+    }
+
+    fn Load(&self, pszfilename: &PCWSTR, _dwmode: STGM) -> Result<()> {
+        let path = unsafe { pszfilename.to_string()? };
+        let mut st = self.this.state.borrow_mut();
+        st.file = Some(PathBuf::from(&path));
+        drop(st);
+        debug_log(&format!("PersistFile::Load: {path}"));
+        Ok(())
+    }
+
+    fn Save(&self, _pszfilename: &PCWSTR, _fremember: windows::Win32::Foundation::BOOL) -> Result<()> {
+        debug_log("IPersistFile::Save (declined)");
+        Err(windows::core::Error::from(E_NOTIMPL))
+    }
+
+    fn SaveCompleted(&self, _pszfilename: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+
+    fn GetCurFile(&self) -> Result<PWSTR> {
+        debug_log("IPersistFile::GetCurFile (declined)");
+        Err(windows::core::Error::from(E_NOTIMPL))
+    }
+}
+
+impl IThumbnailProvider_Impl for WslThumbProvider_Impl {
+    fn GetThumbnail(
+        &self,
+        cx: u32,
+        phbmp: *mut HBITMAP,
+        pdwalpha: *mut WTS_ALPHATYPE,
+    ) -> Result<()> {
+        debug_log(&format!("GetThumbnail cx={cx}"));
+        unsafe {
+            if phbmp.is_null() || pdwalpha.is_null() {
+                return Err(windows::core::Error::from(E_INVALIDARG));
+            }
+            *phbmp = HBITMAP::default();
+            *pdwalpha = WTSAT_ARGB;
+        }
+
+        let outcome = (|| -> Result<()> {
+            let mut st = self.this.state.borrow_mut();
+            st.make_temp_dir();
+            let png = match st.extract(cx) {
+                Some(p) => p,
+                       None => return Err(windows::core::Error::from(E_FAIL)),
+            };
+            let tmp = st.tmp.clone().unwrap();
+            let hbmp = png_to_hbitmap(&png, cx, &tmp)?;
+            unsafe { *phbmp = hbmp; }
+            Ok(())
+        })();
+        self.this.state.borrow_mut().cleanup_temp();
+        debug_log(if outcome.is_ok() { "thumbnail delivered" } else { "thumbnail failed" });
+        outcome
+    }
+}
+
+// Icon layer
+impl IExtractIconW_Impl for WslThumbProvider_Impl {
+    fn GetIconLocation(
+        &self,
+        uflags: u32,
+        psziconfile: PWSTR,
+        cwchmax: u32,
+        pniindex: *mut i32,
+        pwflags: *mut u32,
+    ) -> Result<()> {
+        debug_log(&format!("GetIconLocation flags={uflags:#x} cap={cwchmax}"));
+        unsafe {
+            if pniindex.is_null() || pwflags.is_null() {
+                return Err(windows::core::Error::from(E_INVALIDARG));
+            }
+            let path = match self.this.state.borrow().file.clone() {
+                Some(f) => f.to_string_lossy().to_string(),
+                None => {
+                    debug_log("GetIconLocation: no file set (init route missing?)");
+                    return Err(windows::core::Error::from(E_FAIL));
+                }
+            };
+            let wide: Vec<u16> = path.encode_utf16().collect();
+            let cap = cwchmax as usize;
+            if wide.len() + 1 > cap {
+                return Err(windows::core::Error::from(E_FAIL));
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), psziconfile.as_ptr(), wide.len());
+            *psziconfile.as_ptr().add(wide.len()) = 0;
+            *pniindex = 0;
+            *pwflags |= GIL_NOTFILENAME | GIL_DONTCACHE;
+        }
+        debug_log("GetIconLocation: ok (NOTFILENAME|DONTCACHE)");
+        Ok(())
+    }
+
+    fn Extract(
+        &self,
+        pszfile: &PCWSTR,
+        niconindex: u32,
+        phiconlarge: *mut HICON,
+        phiconsmall: *mut HICON,
+        niconsize: u32,
+    ) -> Result<()> {
+        debug_log(&format!(
+            "Extract idx={niconindex} size={niconsize:#x} large_ptr={} small_ptr={}",
+            !phiconlarge.is_null(),
+                           !phiconsmall.is_null()
+        ));
+        let _ = pszfile;
+        if niconindex != 0 {
+            return Err(windows::core::Error::from(E_FAIL));
+        }
+        // niconsize = MAKELONG(large, small): LOWORD is the LARGE size,
+        // HIWORD the small.
+        let large = niconsize & 0xFFFF;
+        let small = (niconsize >> 16) & 0xFFFF;
+        let large = if large == 0 { 32 } else { large };
+        let small = if small == 0 { 16 } else { small };
+        debug_log(&format!("Extract: small={small} large={large}"));
+
+        let outcome = (|| -> Result<()> {
+            let mut st = self.this.state.borrow_mut();
+            st.make_temp_dir();
+
+            // Raw source fetched ONCE: drives entry policy AND (when SVG)
+            // serves gap-fill renders directly from the vector source.
+            let raw = st.extract_raw();
+            let raw_is_svg = raw.as_deref().map(is_svg);
+            let sizes: Vec<u32> = match raw_is_svg {
+                // 48 included: medium-icons view requests it exactly, and a
+                // native rung beats GDI downscaling from 64.
+                Some(true) => vec![16, 32, 48, 64, 128, 256],
+                       Some(false) => vec![large.max(small)],
+                       None => return Err(windows::core::Error::from(E_FAIL)),
+            };
+
+            let mut entries: Vec<(u32, Vec<u8>)> = Vec::new();
+            for s in &sizes {
+                if let Some(png) = st.extract(*s) {
+                    if !entries.iter().any(|(d, _)| d == s) {
+                        entries.push((*s, png));
+                    }
+                }
+            }
+
+            // Gap coverage: a failed rung must not leave a requested slot
+            // uncovered (LoadImageW would then upscale → blur).
+            let needed: Vec<u32> = [large, small]
+            .iter()
+            .copied()
+            .filter(|&n| n != 0)
+            .collect();
+            for need in needed {
+                let covered = entries.iter().any(|(d, _)| *d >= need);
+                if !covered && !entries.is_empty() {
+                    let mut filled = false;
+
+                    // BEST: render straight from the vector source at the
+                    // needed size — no resampling artifacts at all.
+                    if raw_is_svg == Some(true) {
+                        if let Some(svg) = raw.as_deref() {
+                            if let Some(png) = svg_to_png(svg, need) {
+                                debug_log(&format!("hicon: gap {need}px rendered from SVG"));
+                                entries.push((need, png));
+                                filled = true;
+                            }
+                        }
+                    }
+
+                    // FALLBACK: rescale from the nearest LARGER surviving
+                    // render (else largest smaller). Applies when the
+                    // source is a PNG, or the SVG re-render itself failed.
+                    if !filled {
+                        let source = entries
+                        .iter()
+                        .filter(|(d, _)| *d >= need)
+                        .min_by_key(|(d, _)| *d)
+                        .or_else(|| entries.iter().max_by_key(|(d, _)| *d))
+                        .unwrap();
+                        let tmp = st.tmp.clone().unwrap();
+                        if let Some(png) = rescale_png(&source.1, need, &tmp) {
+                            debug_log(&format!("hicon: gap {need}px filled from {}px", source.0));
+                            entries.push((need, png));
+                            filled = true;
+                        }
+                    }
+
+                    if !filled {
+                        debug_log(&format!("hicon: gap {need}px fallback failed"));
+                    }
+                }
+            }
+
+            if entries.is_empty() {
+                return Err(windows::core::Error::from(E_FAIL));
+            }
+            entries.sort_by_key(|(d, _)| *d);
+
+            let tmp = st.tmp.clone().unwrap();
+            let ico_path = tmp.join("icon.ico");
+            write_ico(&entries, &ico_path)?;
+
+            unsafe {
+                if !phiconlarge.is_null() {
+                    *phiconlarge = load_ico_hicon(&ico_path, large)?;
+                }
+                if !phiconsmall.is_null() && small != large {
+                    *phiconsmall = load_ico_hicon(&ico_path, small)?;
+                } else if !phiconsmall.is_null() {
+                    *phiconsmall = *phiconlarge;
+                }
+            }
+            Ok(())
+        })();
+        self.this.state.borrow_mut().cleanup_temp();
+        debug_log(if outcome.is_ok() { "icon extracted" } else { "icon failed" });
+        outcome
+    }
+}
+
+// -------------------------------------------------------------------
+// class factory + DLL exports
+
+#[implement(IClassFactory)]
+struct WslThumbClassFactory;
+
+impl IClassFactory_Impl for WslThumbClassFactory_Impl {
+    fn CreateInstance(
+        &self,
+        punkouter: Option<&IUnknown>,
+        riid: *const GUID,
+        ppvobject: *mut *mut core::ffi::c_void,
+    ) -> Result<()> {
+        let iid = unsafe { *riid };
+        debug_log(&format!("CreateInstance riid={}", guid_str(&iid)));
+        if punkouter.is_some() {
+            return Err(windows::core::Error::from(CLASS_E_NOAGGREGATION));
+        }
+        if ppvobject.is_null() || riid.is_null() {
+            return Err(windows::core::Error::from(E_INVALIDARG));
+        }
+        unsafe { *ppvobject = core::ptr::null_mut(); }
+
+        let instance = WslThumbProvider::new();
+        unsafe {
+            if iid == IUnknown::IID {
+                let o: IUnknown = instance.into();
+                *ppvobject = o.into_raw();
+            } else if iid == IThumbnailProvider::IID {
+                let o: IThumbnailProvider = instance.into();
+                *ppvobject = o.into_raw();
+            } else if iid == IExtractIconW::IID {
+                let o: IExtractIconW = instance.into();
+                *ppvobject = o.into_raw();
+            } else if iid == IPersist::IID {
+                let o: IPersist = instance.into();
+                *ppvobject = o.into_raw();
+            } else if iid == IPersistFile::IID {
+                let o: IPersistFile = instance.into();
+                *ppvobject = o.into_raw();
+            } else if iid == IInitializeWithFile::IID {
+                let o: IInitializeWithFile = instance.into();
+                *ppvobject = o.into_raw();
+            } else if iid == IInitializeWithStream::IID {
+                let o: IInitializeWithStream = instance.into();
+                *ppvobject = o.into_raw();
+            } else if iid == IInitializeWithItem::IID {
+                let o: IInitializeWithItem = instance.into();
+                *ppvobject = o.into_raw();
+            } else {
+                debug_log(&format!("CreateInstance: E_NOINTERFACE for {iid:?}"));
+                return Err(windows::core::Error::from(E_NOINTERFACE));
+            }
+        }
+        Ok(())
+    }
+
+    fn LockServer(&self, flock: windows::Win32::Foundation::BOOL) -> Result<()> {
+        debug_log(&format!("LockServer lock={flock:?}"));
+        Ok(())
+    }
+}
+
+#[no_mangle]
+extern "system" fn DllGetClassObject(
+    rclsid: *const GUID,
+    riid: *const GUID,
+    ppv: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    unsafe {
+        debug_log(&format!(
+            "DllGetClassObject rclsid={} riid={}",
+            guid_str(&*rclsid),
+                           guid_str(&*riid)
+        ));
+        if ppv.is_null() || riid.is_null() || rclsid.is_null() {
+            return E_INVALIDARG.into();
+        }
+        if *rclsid != provider_clsid() {
+            debug_log("DllGetClassObject: unknown CLSID");
+            return CLASS_E_CLASSNOTAVAILABLE.into();
+        }
+        let iid = *riid;
+        if iid != IClassFactory::IID && iid != IUnknown::IID {
+            return E_NOINTERFACE.into();
+        }
+        let factory = WslThumbClassFactory;
+        if iid == IClassFactory::IID {
+            let f: IClassFactory = factory.into();
+            *ppv = f.into_raw();
+        } else {
+            let u: IUnknown = factory.into();
+            *ppv = u.into_raw();
+        }
+        debug_log("DllGetClassObject: factory handed out");
+        S_OK.into()
+    }
+}
+
+#[no_mangle]
+extern "system" fn DllCanUnloadNow() -> HRESULT {
+    S_FALSE.into()
+}

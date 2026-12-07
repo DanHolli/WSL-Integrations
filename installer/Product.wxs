@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- UpgradeCode NEVER changes once released; ProductCode is regenerated per release -->
+  <Package Name="WSL Integrations"
+           Manufacturer="DanHolli"
+           Version="0.1.0"
+           UpgradeCode="f06d68b9-104e-4470-8029-e32fe2da8e56"
+           Compressed="yes"
+           Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of WSL Integration is already installed." />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <WixVariable Id="WixUI_InstallMode" Value="InstallPerMachine" />
+    <Feature Id="Main" Title="WSL Integration" Level="1">
+      <Feature Id="WslThumbs" Title="WslThumbs provider (thumbnails &amp; icons)" Level="1">
+        <ComponentGroupRef Id="WslThumbsComponents" />
+      </Feature>
+      <Feature Id="FileAssoc" Title="Linux file associations" Level="1">
+        <ComponentGroupRef Id="FileAssocComponents" />
+      </Feature>
+    </Feature>
+
+    <!-- DESTINATION: overridable at the command line with INSTALLFOLDER="..." -->
+    <!-- ProgramFiles6432Folder: 64-bit tree on x64/arm64, 32-bit on x86 -->
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="DanHolliFolder" Name="DanHolli">
+        <Directory Id="INSTALLFOLDER" Name="WSLintegrations" />
+      </Directory>
+      </StandardDirectory>
+      </Package>
+</Wix>
